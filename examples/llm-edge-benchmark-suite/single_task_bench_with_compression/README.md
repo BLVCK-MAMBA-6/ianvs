@@ -58,3 +58,48 @@ the time in milliseconds from the start of a request to the first streamed chunk
 containing generated text. It includes prompt processing and the wait for that text.
 
 The bundled prompts are for checking that the pipeline runs.
+
+## Automated validation
+
+The repository's example inventory enables this example for dynamic
+validation on Ubuntu 24.04 x86-64 with Python 3.11 and no GPU. This uses the
+same validation runner as other examples; a separate benchmark workflow is
+not required.
+
+To run that validation locally, start from a clean Python 3.11 virtual
+environment on Ubuntu. Install the compiler and CMake as described above,
+then install Ianvs and the validator dependencies from the repository root:
+
+```bash
+python -m pip install -r requirements.txt resources/third_party/sedna-0.6.0.1-py3-none-any.whl
+python -m pip install -e . --no-deps
+python -m pip install -r .github/workflows/validator/requirements.txt
+python .github/workflows/validator/validation_runner.py \
+  --dependency --pip-install --prepare-env --smoke \
+  --example llama_cpp_single_task_with_compression \
+  --timeout 900 --report compression-validation.md
+```
+
+The inventory's dependency hook installs CPU Torch and builds the
+`llama-cpp-python` bindings with CPU options. The preparation step downloads
+the approximately 1.27 GB FP16 model and the pinned llama.cpp b12110 Linux
+release. It downloads fresh copies on each full validation run. These steps
+need internet access and take more time and disk space than static checks.
+Run them in a disposable environment; `--pip-install` changes its packages.
+Asset preparation has its own 900-second timeout; the command above allows
+900 seconds each for dependency installation and smoke execution.
+
+The smoke hook deletes the previous `_q8_0.gguf`, runs the real benchmark in
+a temporary results workspace, and requires:
+
+- a newly generated GGUF file;
+- a loading-log line naming that exact compressed file;
+- non-empty `selected_rank.csv` and `all_rank.csv` with matching, positive,
+  finite latency, first-text latency, throughput, and process memory values;
+- first-text latency no greater than full request latency.
+
+The validator report records a short summary of those checks and the measured
+values. Temporary ranking files are removed after checking. Mocked LLM
+responses are rejected for this target. The three bundled prompts check
+whether the pipeline runs; this does not test answer accuracy or compare
+compressed and uncompressed model performance.
