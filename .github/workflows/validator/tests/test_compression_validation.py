@@ -18,6 +18,8 @@
 
 import contextlib
 import csv
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import io
 import os
@@ -25,6 +27,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -346,6 +349,145 @@ class PreparationAndInventoryTests(unittest.TestCase):
                             with self.assertRaises(RuntimeError):
                                 assets.download("unused", destination, gguf=True)
                             self.assertEqual(destination.read_bytes(), b"old download")
+
+
+class ResumableModelTests(unittest.TestCase):
+    """Saved bytes are reused only when ranges and the final checksum match."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(self.temporary.cleanup)
+        self.model = Path(self.temporary.name) / "model.gguf"
+        self.partial = self.model.with_name("model.gguf.part")
+        self.payload = b"GGUFsynthetic weights"
+        constants = patch.multiple(
+            assets, MODEL_SIZE=len(self.payload),
+            MODEL_SHA256=hashlib.sha256(self.payload).hexdigest(),
+        )
+        constants.start()
+        self.addCleanup(constants.stop)
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def response(self, payload, offset=None):
+        response = io.BytesIO(payload)
+        response.status = 206 if offset else 200
+        response.headers = {} if offset is None else {
+            "Content-Range": f"bytes {offset}-{len(self.payload)-1}/{len(self.payload)}",
+        }
+        return response
+
+    def test_verified_cached_input_does_not_download(self):
+        self.model.write_bytes(self.payload)
+        with patch.object(assets, "urlopen") as download:
+            assets.download_model(self.model)
+            download.assert_not_called()
+
+    def test_completed_partial_is_verified_then_published(self):
+        self.partial.write_bytes(self.payload)
+        with patch.object(assets, "urlopen") as download:
+            assets.download_model(self.model)
+            download.assert_not_called()
+        self.assertEqual(self.model.read_bytes(), self.payload)
+        self.assertFalse(self.partial.exists())
+
+    def test_resumes_correct_range(self):
+        self.partial.write_bytes(self.payload[:8])
+        with patch.object(assets, "urlopen", return_value=
+                          self.response(self.payload[8:], 8)) as download:
+            assets.download_model(self.model)
+        self.assertEqual(download.call_args.args[0].get_header("Range"), "bytes=8-")
+        self.assertEqual(self.model.read_bytes(), self.payload)
+
+    def test_resume_over_real_local_http(self):
+        payload = self.payload
+        seen = []
+
+        class RangeHandler(BaseHTTPRequestHandler):
+            """Serve a local fixture, never an external model download."""
+
+            def do_GET(self):  # pylint: disable=invalid-name
+                seen.append(self.headers.get("Range"))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 8-{len(payload)-1}/{len(payload)}")
+                self.send_header("Content-Length", str(len(payload) - 8))
+                self.end_headers()
+                self.wfile.write(payload[8:])
+
+            def log_message(self, *_args):
+                pass
+
+        self.partial.write_bytes(payload[:8])
+        with HTTPServer(("127.0.0.1", 0), RangeHandler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}/model.gguf"
+                with patch.object(assets, "MODEL_URL", url):
+                    assets.download_model(self.model)
+            finally:
+                server.shutdown()
+                worker.join(timeout=2)
+        self.assertEqual(seen, ["bytes=8-"])
+        self.assertEqual(self.model.read_bytes(), payload)
+
+    def test_ignored_or_wrong_range_never_appends(self):
+        for status, header in ((200, ""), (206, "bytes 0-20/21"),
+                               (206, "bytes 8-20/999"), (206, "malformed")):
+            with self.subTest(status=status, header=header):
+                saved = self.payload[:8]
+                self.partial.write_bytes(saved)
+                response = self.response(self.payload[8:], 8)
+                response.status = status
+                response.headers["Content-Range"] = header
+                with patch.object(assets, "urlopen", return_value=response), \
+                        self.assertRaises(RuntimeError):
+                    assets.download_model(self.model)
+                self.assertEqual(self.partial.read_bytes(), saved)
+                self.assertFalse(self.model.exists())
+
+    def test_short_response_retains_bytes_for_retry(self):
+        with patch.object(assets, "urlopen", return_value=self.response(self.payload[:8])), \
+                self.assertRaises(RuntimeError):
+            assets.download_model(self.model)
+        self.assertEqual(self.partial.read_bytes(), self.payload[:8])
+        with patch.object(assets, "urlopen", return_value=self.response(self.payload[8:], 8)):
+            assets.download_model(self.model)
+        self.assertEqual(self.model.read_bytes(), self.payload)
+
+    def test_network_failure_retains_existing_partial(self):
+        self.partial.write_bytes(self.payload[:8])
+        with patch.object(assets, "urlopen", side_effect=TimeoutError("network timeout")), \
+                self.assertRaises(TimeoutError):
+            assets.download_model(self.model)
+        self.assertEqual(self.partial.read_bytes(), self.payload[:8])
+
+    def test_wrong_checksum_never_publishes_model(self):
+        corrupt = b"GGUF" + b"x" * (len(self.payload) - 4)
+        with patch.object(assets, "urlopen", return_value=self.response(corrupt)), \
+                self.assertRaises(RuntimeError):
+            assets.download_model(self.model)
+        self.assertFalse(self.model.exists())
+        self.assertEqual(self.partial.read_bytes(), corrupt)
+
+    def test_corrupt_complete_partial_is_not_reused(self):
+        corrupt = b"x" * len(self.payload)
+        self.partial.write_bytes(corrupt)
+        with patch.object(assets, "urlopen") as download, self.assertRaises(RuntimeError):
+            assets.download_model(self.model)
+        download.assert_not_called()
+        self.assertEqual(self.partial.read_bytes(), corrupt)
+
+    def test_oversized_partial_is_rejected(self):
+        self.partial.write_bytes(self.payload + b"extra")
+        with patch.object(assets, "urlopen") as download, self.assertRaises(RuntimeError):
+            assets.download_model(self.model)
+        download.assert_not_called()
+
+    def test_corrupt_cached_input_is_not_trusted(self):
+        self.model.write_bytes(b"wrong input")
+        with patch.object(assets, "urlopen", return_value=self.response(self.payload)):
+            assets.download_model(self.model)
+        self.assertEqual(self.model.read_bytes(), self.payload)
 
 
 if __name__ == "__main__":

@@ -77,17 +77,31 @@ python -m pip install -r .github/workflows/validator/requirements.txt
 python .github/workflows/validator/validation_runner.py \
   --dependency --pip-install --prepare-env --smoke \
   --example llama_cpp_single_task_with_compression \
-  --timeout 900 --report compression-validation.md
+  --timeout 900 --format json --report compression-validation.json
 ```
 
 The inventory's dependency hook installs CPU Torch and builds the
 `llama-cpp-python` bindings with CPU options. The preparation step downloads
 the approximately 1.27 GB FP16 model and the pinned llama.cpp b12110 Linux
-release. It downloads fresh copies on each full validation run. These steps
+release. The FP16 input is pinned to a model revision and verified against its
+published size and SHA-256. A matching input is reused; interrupted downloads
+remain in a `.gguf.part` file and resume on the next attempt using HTTP ranges. The
+quantizer archive is downloaded on each preparation run. These steps
 need internet access and take more time and disk space than static checks.
 Run them in a disposable environment; `--pip-install` changes its packages.
 Asset preparation has its own 900-second timeout; the command above allows
 900 seconds each for dependency installation and smoke execution.
+
+On a slow connection, the model download may exceed the preparation timeout.
+To download it with visible progress beforehand, run the same preparation
+script directly, then rerun the full validator command above:
+
+```bash
+python -u examples/llm-edge-benchmark-suite/single_task_bench_with_compression/scripts/prepare_assets.py
+```
+
+The validator will verify and reuse that FP16 input. It still removes the old
+Q8_0 output and performs fresh compression and inference on every smoke run.
 
 The smoke hook deletes the previous `_q8_0.gguf`, runs the real benchmark in
 a temporary results workspace, and requires:
@@ -98,7 +112,7 @@ a temporary results workspace, and requires:
   finite latency, first-text latency, throughput, and process memory values;
 - first-text latency no greater than full request latency.
 
-The validator report records a short summary of those checks and the measured
+The JSON report records a short summary of those checks and the measured
 values. Temporary ranking files are removed after checking. Mocked LLM
 responses are rejected for this target. The three bundled prompts check
 whether the pipeline runs; this does not test answer accuracy or compare

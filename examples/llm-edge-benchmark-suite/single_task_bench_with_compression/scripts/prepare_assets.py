@@ -14,24 +14,91 @@
 
 """Download the README's FP16 Qwen input and Linux x86-64 quantizer for CI."""
 
+import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 
 MODEL_NAME = "qwen2.5-0.5b-instruct-fp16.gguf"
+# Qwen's published LFS size and SHA-256 at this immutable model revision:
+# https://huggingface.co/api/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF?blobs=true
+MODEL_REVISION = "9217f5db79a29953eb74d5343926648285ec7e67"
+MODEL_SIZE = 1266425696
+MODEL_SHA256 = "8e0ae26000627ed62de0e78e41860af70094558b9d2913385c842a6aa06cf3fc"
 MODEL_URL = (
-    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/"
-    + MODEL_NAME
+    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/"
+    + MODEL_REVISION + "/" + MODEL_NAME
 )
 QUANTIZER_URL = (
     "https://github.com/ggml-org/llama.cpp/releases/download/b12110/"
     "llama-b12110-bin-ubuntu-x64.tar.gz"
 )
+
+
+def verified_model(path):
+    """Require the published full length and checksum before reusing input weights."""
+    if not path.is_file() or path.stat().st_size != MODEL_SIZE:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == MODEL_SHA256
+
+
+def download_model(destination):
+    """Resume persistent partial input, publishing it only after checksum validation."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if verified_model(destination):
+        print(f"Reusing SHA-256 verified FP16 input: {destination}", flush=True)
+        return
+    partial = destination.with_name(destination.name + ".part")
+    if partial.exists() and partial.stat().st_size > MODEL_SIZE:
+        raise RuntimeError(f"Oversized partial model; remove {partial} before retrying.")
+    if not verified_model(partial):
+        if partial.exists() and partial.stat().st_size == MODEL_SIZE:
+            raise RuntimeError(f"Model checksum mismatch; remove {partial} before retrying.")
+        print(f"Downloading FP16 input to {partial}; interrupted bytes are retained.", flush=True)
+        resume_model_download(partial)
+    if not verified_model(partial):
+        raise RuntimeError(f"Model length or SHA-256 mismatch; partial retained at {partial}.")
+    os.replace(str(partial), str(destination))
+    print("FP16 input length and SHA-256 verified.", flush=True)
+
+
+def resume_model_download(partial):
+    """Accept a resumed response only when its range matches the saved offset."""
+    offset = partial.stat().st_size if partial.exists() else 0
+    headers = {"Range": f"bytes={offset}-"} if offset else {}
+    request = Request(MODEL_URL, headers=headers)
+    with urlopen(request, timeout=120) as response:
+        if offset:
+            byte_range = re.fullmatch(
+                r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", "")
+            )
+            if (response.status != 206 or not byte_range
+                    or int(byte_range[1]) != offset or int(byte_range[3]) != MODEL_SIZE):
+                raise RuntimeError(
+                    "Server did not return the requested model range; partial retained."
+                )
+        with partial.open("ab" if offset else "wb") as output:
+            received = offset
+            last_report = offset
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+                received += len(chunk)
+                if received - last_report >= 4 * 1024 * 1024:
+                    print(f"FP16 download: {received}/{MODEL_SIZE} bytes", flush=True)
+                    last_report = received
 
 
 def download(url, destination, gguf=False):
@@ -58,7 +125,7 @@ def main():
         raise RuntimeError("This asset setup supports Linux x86-64, as used by CI.")
     repo_root = Path(__file__).resolve().parents[4]
     model = repo_root / "models" / "qwen" / MODEL_NAME
-    download(MODEL_URL, model, gguf=True)
+    download_model(model)
     quantizer_dir = repo_root / "llama.cpp"
     quantizer_dir.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ianvs-quantizer-") as directory:
